@@ -74,6 +74,11 @@ SLOW_DOWN_ERRORS = (
 log = logging.getLogger("bridge")
 
 
+def logged_out(error):
+    """Instagram ended our login session (expired cookie, logged out elsewhere)."""
+    return "user_has_logged_out" in str(error) or "login_required" in str(error)
+
+
 def env(name, required=True):
     value = os.getenv(name, "").strip()
     if required and not value:
@@ -83,7 +88,7 @@ def env(name, required=True):
 
 def instagram_login():
     cl = Client()
-    cl.delay_range = [0.5, 1]  # short human-like pause before requests
+    cl.delay_range = [0.1, 0.3]  # tiny pause before each request
     if SESSION_FILE.exists():
         # Reuse the saved session; logging in fresh every start looks suspicious.
         cl.load_settings(SESSION_FILE)
@@ -175,6 +180,20 @@ def flatten_to_jpeg(src, dst, min_side=0):
         flat.save(dst, "JPEG", quality=92)
 
 
+def animated_to_gif(src, dst):
+    """ffmpeg can't read animated WebP, so unpack the frames with Pillow."""
+    from PIL import Image, ImageSequence
+    frames, durations = [], []
+    with Image.open(src) as im:
+        for frame in ImageSequence.Iterator(im):
+            rgba = frame.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, "white")
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            frames.append(flat)
+            durations.append(frame.info.get("duration", 100) or 100)
+    frames[0].save(dst, save_all=True, append_images=frames[1:], duration=durations, loop=0)
+
+
 def prepare_for_instagram(path, folder, content_type="", flatten=False):
     """Convert a file into something Instagram accepts.
 
@@ -198,8 +217,12 @@ def prepare_for_instagram(path, folder, content_type="", flatten=False):
             return "photo", path
     if kind == "video":
         target = out.with_suffix(".mp4")
+        source = path
+        if path.suffix.lower() == ".webp":
+            source = out.with_suffix(".gif")
+            animated_to_gif(path, source)
         run_ffmpeg(
-            "-i", path,
+            "-i", source,
             "-vf", "scale='trunc(min(720,iw)/2)*2':-2,format=yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", target,
@@ -382,7 +405,7 @@ def reaction_pairs(msg):
 
 
 class Bridge(discord.Client):
-    def __init__(self, ig, thread_id, channel_id, allowed_ids, poll_seconds, default_reaction="❤️"):
+    def __init__(self, ig, thread_id, channel_id, allowed_ids, poll_seconds, default_reaction="❤️", send_gap=0.5):
         intents = discord.Intents.default()
         intents.message_content = True
         # Never let text from Instagram ping anyone on Discord.
@@ -393,12 +416,15 @@ class Bridge(discord.Client):
         self.allowed_ids = allowed_ids
         self.poll_seconds = poll_seconds
         self.default_reaction = default_reaction
+        self.send_gap = send_gap   # minimum seconds between messages we send to Instagram
+        self.last_send = 0.0
         self.map_to_ig, self.map_to_discord = load_emoji_map()
         self.ig_lock = asyncio.Lock()    # instagrapi is not thread-safe
         self.send_lock = asyncio.Lock()  # keeps outgoing messages in order
         self.ig_stopped = False
         self.names = {}
         self.session = None  # downloads only; discord.Client.http is the Discord API client
+        self.dc_used = {}  # (discord message, ig emoji) -> emoji we actually added
         self.wake = asyncio.Event()  # set when Instagram pushes a new message
         state = {}
         if STATE_FILE.exists():
@@ -508,6 +534,8 @@ class Bridge(discord.Client):
                 log.warning("Instant notifications off (%s); using timed checks", type(error).__name__)
                 return
             except Exception as error:
+                if logged_out(error):
+                    return  # the main loop reports this and stops the bridge
                 if time.monotonic() - started > 120:
                     retry = 5
                 log.warning(
@@ -650,7 +678,10 @@ class Bridge(discord.Client):
         mapped = self.map_to_discord.get(key) or self.map_to_discord.get(key.replace(VS16, ""))
         if mapped:
             options.append(discord.PartialEmoji.from_str(mapped))
-        options += [key + VS16, key, self.default_reaction]
+        plain, styled = key.replace(VS16, ""), key.replace(VS16, "") + VS16
+        # Hearts need the emoji-style form; everything else is tried plain first.
+        options += [styled, plain] if plain == "❤" else [plain, styled]
+        options.append(self.default_reaction)
         unique = []
         for option in options:
             if str(option) not in [str(x) for x in unique]:
@@ -659,17 +690,24 @@ class Bridge(discord.Client):
 
     async def react_on_discord(self, channel, discord_id, key, remove=False):
         target = channel.get_partial_message(int(discord_id))
-        for emoji in self.discord_candidates(key):
+        used = self.dc_used.get((str(discord_id), key))
+        if remove:
+            # Remove whatever we added; never touch the default unless we know we used it.
+            candidates = [used] if used else self.discord_candidates(key)[:-1]
+        else:
+            candidates = self.discord_candidates(key)
+        for emoji in candidates:
             try:
                 if remove:
                     await target.remove_reaction(emoji, self.user)
+                    self.dc_used.pop((str(discord_id), key), None)
                 else:
                     await target.add_reaction(emoji)
+                    self.dc_used[(str(discord_id), key)] = emoji
                     return
             except discord.HTTPException as error:
                 if error.code == 10008:  # message was deleted
                     return
-        # When removing, we try every candidate because we don't know which one was used.
 
     async def sync_reactions(self, channel, messages):
         changed = False
@@ -729,7 +767,11 @@ class Bridge(discord.Client):
             except SLOW_DOWN_ERRORS:
                 log.warning("Instagram says slow down; pausing 15 minutes")
                 wait = 15 * 60
-            except Exception:
+            except Exception as error:
+                if logged_out(error):
+                    await self.stop_instagram(channel, error, "Instagram logged the account out. "
+                                              "Get a fresh sessionid, delete session.json, then restart.")
+                    return
                 failures += 1
                 log.exception("Polling failed (%d in a row)", failures)
                 wait = min(self.poll_seconds * 2 ** failures, 15 * 60)
@@ -744,14 +786,14 @@ class Bridge(discord.Client):
             except TimeoutError:
                 pass
 
-    async def stop_instagram(self, channel, error):
+    async def stop_instagram(self, channel, error, note=None):
         if self.ig_stopped:
             return
         self.ig_stopped = True
         log.error("Instagram stopped the bridge: %r", error)
         await channel.send(
             f"⚠️ Bridge paused: Instagram returned `{type(error).__name__}`. "
-            "The owner should open Instagram, clear any security prompt, then restart the bot."
+            + (note or "The owner should open Instagram, clear any security prompt, then restart the bot.")
         )
 
     # ---------- Discord -> Instagram ----------
@@ -768,23 +810,33 @@ class Bridge(discord.Client):
             return
         async with self.send_lock:
             if self.ig_stopped:
-                await message.add_reaction("❌")
-                return
-            try:
-                ok = await self.forward_to_instagram(message)
-                await message.add_reaction("✅" if ok else "⚠️")
-            except STOP_ERRORS as error:
-                await message.add_reaction("❌")
-                await self.stop_instagram(message.channel, error)
-            except Exception:
-                log.exception("Could not send to Instagram")
-                await message.add_reaction("❌")
-            await asyncio.sleep(random.uniform(2, 4))  # pace outgoing messages
+                result = "❌"
+            else:
+                try:
+                    result = "✅" if await self.forward_to_instagram(message) else "⚠️"
+                except STOP_ERRORS as error:
+                    result = "❌"
+                    await self.stop_instagram(message.channel, error)
+                except Exception:
+                    log.exception("Could not send to Instagram")
+                    result = "❌"
+        try:  # after the lock is released, so the next message isn't held up
+            await message.add_reaction(result)
+        except discord.HTTPException:
+            pass
+
+    async def pace(self):
+        """Keep a small gap between sends, but never delay the first message after a pause."""
+        wait = self.send_gap - (time.monotonic() - self.last_send)
+        if wait > 0:
+            await asyncio.sleep(wait * random.uniform(0.8, 1.2))
 
     async def send_and_remember(self, func, *args):
+        await self.pace()
         # Holding the lock until the ID is saved stops the poller echoing it back.
         async with self.ig_lock:
             sent = await asyncio.to_thread(func, *args, thread_ids=[int(self.thread_id)])
+            self.last_send = time.monotonic()
             self.remember(sent.id)
             self.rx.setdefault(str(sent.id), [])
             self.save_state()
@@ -792,7 +844,7 @@ class Bridge(discord.Client):
 
     async def forward_to_instagram(self, message):
         """Send a Discord message to the group. Returns False if part of it fell back to a link."""
-        name = message.author.display_name
+        name = message.author.name  # the account username, not the server nickname
         emojis = {}
 
         def swap(match):
@@ -832,34 +884,43 @@ class Bridge(discord.Client):
         async def push(func, *args):
             sent_messages.append(await self.send_and_remember(func, *args))
 
-        if body:
-            for part in split_text(body, IG_LIMIT):
-                await push(self.send_text, f"{name}: {part}")
-        else:
-            await push(self.send_text, f"{name}:")
-
         ok, fallback = True, []
-        with tempfile.TemporaryDirectory() as folder:
-            for index, job in enumerate(jobs):
-                try:
-                    got = await self.fetch(job.url, MAX_DOWNLOAD)
-                    if got is None:
-                        raise ValueError("file is too big")
-                    path = Path(folder) / f"{index}{Path(job.name).suffix.lower()}"
-                    path.write_bytes(got[0])
-                    kind, converted = await asyncio.to_thread(
-                        prepare_for_instagram, path, folder, job.content_type, job.flatten
-                    )
-                    if kind is None:
-                        raise ValueError("Instagram can't take this file type")
-                    await push(self.send_media, kind, converted, job.waveform)
-                except STOP_ERRORS:
-                    raise
-                except Exception:
-                    log.exception("Could not send %s to Instagram", job.name)
-                    ok = False
-                    fallback.append(job.url)
-                await asyncio.sleep(random.uniform(1, 2))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            async def prepare(index, job):
+                got = await self.fetch(job.url, MAX_DOWNLOAD)
+                if got is None:
+                    raise ValueError("file is too big")
+                path = Path(folder) / f"{index}{Path(job.name).suffix.lower()}"
+                path.write_bytes(got[0])
+                kind, converted = await asyncio.to_thread(
+                    prepare_for_instagram, path, folder, job.content_type, job.flatten
+                )
+                if kind is None:
+                    raise ValueError("Instagram can't take this file type")
+                return kind, converted
+
+            # Start downloading and converting right away, while the text goes out.
+            prepared = [asyncio.create_task(prepare(i, job)) for i, job in enumerate(jobs)]
+            try:
+                if body:
+                    for part in split_text(body, IG_LIMIT):
+                        await push(self.send_text, f"{name}: {part}")
+                else:
+                    await push(self.send_text, f"{name}:")
+                for job, task in zip(jobs, prepared):
+                    try:
+                        kind, converted = await task
+                        await push(self.send_media, kind, converted, job.waveform)
+                    except STOP_ERRORS:
+                        raise
+                    except Exception:
+                        log.exception("Could not send %s to Instagram", job.name)
+                        ok = False
+                        fallback.append(job.url)
+            finally:
+                for task in prepared:
+                    task.cancel()
+                await asyncio.gather(*prepared, return_exceptions=True)
         if fallback:
             await push(self.send_text, f"{name}: " + "\n".join(fallback))
 
@@ -915,7 +976,8 @@ class Bridge(discord.Client):
                     self.set_my_reaction(ig_id, emoji, adding)
                     return
                 except STOP_ERRORS as error:
-                    await self.stop_instagram(self.get_channel(self.channel_id), error)
+                    channel = self.get_channel(self.channel_id) or await self.fetch_channel(self.channel_id)
+                    await self.stop_instagram(channel, error)
                     return
                 except Exception:
                     log.exception("Could not %s reaction %s on Instagram",
@@ -949,7 +1011,8 @@ def main():
     allowed = {int(x) for x in env("ALLOWED_DISCORD_IDS", required=False).split(",") if x.strip()}
     poll = max(15, int(env("POLL_SECONDS", required=False) or 30))
     default_reaction = env("DEFAULT_REACTION", required=False) or "❤️"
-    bridge = Bridge(instagram_login(), thread_id, channel_id, allowed, poll, default_reaction)
+    send_gap = float(env("SEND_GAP_SECONDS", required=False) or 0.5)
+    bridge = Bridge(instagram_login(), thread_id, channel_id, allowed, poll, default_reaction, send_gap)
     bridge.run(token, log_handler=None)
 
 
